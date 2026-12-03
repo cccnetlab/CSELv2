@@ -9,8 +9,10 @@ import subprocess
 import sys
 import time
 import shutil
+import stat
 import tkinter
 import traceback
+from pathlib import Path
 from crontab import CronTab
 import pwd, grp, psutil
 from tkinter import *
@@ -219,7 +221,7 @@ vulnerability_template = {
     #                       "Category": 'Program Management'},
     "Forensic": {
         "Definition": "Enable this to score the competitor for answering forensic a question.",
-        "Description": 'This will score the competitor for answering forensic questions. To add more questions press the "Add" button. To remove questions press the "X" button next to the question you want to remove. The location will automatically be set to the desktop location configured in the main page. A file will automatically be named and added to the desktop upon saving or committing the configuration.',
+        "Description": 'Use "Add" to create a question and "X" to remove it. Location defaults to a numbered text file on the desktop. Edit the full file path to change where the question is saved.',
         "Checks": "Question:Str,Answers:Str,Location:Str",
         "Category": "File Management",
     },
@@ -708,7 +710,8 @@ class Config(Tk):
         Args:
             frame (tk.Frame): Frame to display the report.
         """
-        save_config()
+        if not save_config():
+            return
         for i in frame.grid_slaves():
             i.destroy()
         wrap = int(self.winfo_screenwidth() * 2 / 3 / 5) - 86
@@ -772,6 +775,37 @@ class Config(Tk):
                                 temp_col += 1
             if not cat_tested:
                 category_frame.destroy()
+
+
+def forensic_desktop():
+    username = os.environ.get("SUDO_USER")
+    home = Path(pwd.getpwnam(username).pw_dir) if username else Path.home()
+    return home / "Desktop"
+
+
+def default_forensic_location(entry, idx):
+    desktop = forensic_desktop()
+    assigned = set()
+    for row_id, row in entry.items():
+        if row_id not in (1, idx):
+            value = row["Checks"]["Location"].get().strip()
+            if value:
+                assigned.add(Path(os.path.abspath(desktop / value)))
+
+    number = 1
+    while True:
+        candidate = desktop / f"Forensic Question {number}.txt"
+        if candidate not in assigned and not os.path.lexists(candidate):
+            return candidate
+        number += 1
+
+
+def add_forensic_location_entry(frame, entry, idx, column):
+    location = entry[idx]["Checks"]["Location"]
+    if not location.get().strip():
+        location.set(str(default_forensic_location(entry, idx)))
+    frame.grid_columnconfigure(column, weight=1)
+    ttk.Entry(frame, textvariable=location).grid(row=0, column=column, sticky=EW)
 
 
 def load_modify_settings(frame, entry, name, idx):
@@ -885,28 +919,7 @@ def load_modify_settings(frame, entry, name, idx):
             ).grid(row=0, column=r, sticky=EW)
             c = r + 1
         elif t == "Location":
-            # Make Location field read-only for forensic questions
-            modifyPageListRow.grid_columnconfigure(r, weight=1)
-            # Auto-fill with next available forensic question path if currently empty
-            if not entry[idx]["Checks"][t].get():
-                desktop_path = root.MenuSettings["Desktop"].get()
-                existing_numbers = set()
-                for q_key in entry:
-                    if q_key != 1 and q_key != idx:
-                        loc_val = entry[q_key]["Checks"].get("Location")
-                        if loc_val:
-                            loc_str = loc_val.get() if hasattr(loc_val, 'get') else str(loc_val)
-                            if "Forensic Question " in loc_str and loc_str.endswith(".txt"):
-                                try:
-                                    existing_numbers.add(int(os.path.basename(loc_str)[18:-4]))
-                                except ValueError:
-                                    pass
-                q_num = 1
-                while q_num in existing_numbers:
-                    q_num += 1
-                entry[idx]["Checks"][t].set(desktop_path + "Forensic Question " + str(q_num) + ".txt")
-            location_entry = ttk.Entry(modifyPageListRow, textvariable=entry[idx]["Checks"][t], state="readonly")
-            location_entry.grid(row=0, column=r, sticky=EW)
+            add_forensic_location_entry(modifyPageListRow, entry, idx, r)
             c = r + 1
         elif t == "Protocol":
             modifyPageListRow.grid_columnconfigure(r, weight=1)
@@ -1091,28 +1104,7 @@ def add_row(frame, entry, name):
             ).grid(row=0, column=r, sticky=EW)
             c = r + 1
         elif t == "Location":
-            # Make Location field read-only for forensic questions
-            mod_frame.grid_columnconfigure(r, weight=1)
-            # Auto-fill with next available forensic question path if currently empty
-            if not entry[idx]["Checks"][t].get():
-                desktop_path = root.MenuSettings["Desktop"].get()
-                existing_numbers = set()
-                for q_key in entry:
-                    if q_key != 1 and q_key != idx:
-                        loc_val = entry[q_key]["Checks"].get("Location")
-                        if loc_val:
-                            loc_str = loc_val.get() if hasattr(loc_val, 'get') else str(loc_val)
-                            if "Forensic Question " in loc_str and loc_str.endswith(".txt"):
-                                try:
-                                    existing_numbers.add(int(os.path.basename(loc_str)[18:-4]))
-                                except ValueError:
-                                    pass
-                q_num = 1
-                while q_num in existing_numbers:
-                    q_num += 1
-                entry[idx]["Checks"][t].set(desktop_path + "Forensic Question " + str(q_num) + ".txt")
-            location_entry = ttk.Entry(mod_frame, textvariable=entry[idx]["Checks"][t], state="readonly")
-            location_entry.grid(row=0, column=r, sticky=EW)
+            add_forensic_location_entry(mod_frame, entry, idx, r)
             c = r + 1
         elif t == "Protocol":
             mod_frame.grid_columnconfigure(r, weight=1)
@@ -1249,92 +1241,55 @@ def set_file_only(var, mode):
 
 # check
 def create_forensic():
-    """
-    Create forensic question files on the desktop if enabled.
+    """Write enabled forensic questions to their configured paths."""
+    questions = vuln_settings["Forensic"]
+    if not questions[1]["Enabled"].get():
+        return
 
-    Args:
-        None
-
-    Returns:
-        None
-    """
-    qHeader = (
-        "This is a forensics question. Answer it below(answers are case sensitive)\n---------------------------------------\n"
+    header = (
+        "This is a forensics question. Answer it below(answers are case sensitive)\n"
+        "---------------------------------------\n"
     )
-    qFooter = "\n\nANSWER: <TypeAnswerHere>"
-    if vuln_settings["Forensic"][1]["Enabled"].get() == 1:
-        # Check what forensic question numbers already exist on the desktop
-        desktop_path = str(root.MenuSettings["Desktop"].get())
-        existing_numbers = set()
-        
-        if os.path.exists(desktop_path):
-            for filename in os.listdir(desktop_path):
-                if filename.startswith("Forensic Question ") and filename.endswith(".txt"):
-                    try:
-                        # Extract the number from "Forensic Question X.txt"
-                        num_str = filename[18:-4]  # Skip "Forensic Question " and ".txt"
-                        num = int(num_str)
-                        existing_numbers.add(num)
-                    except ValueError:
-                        pass  # Ignore files with non-numeric numbers
-        
-        # Also check existing Location values in other questions
-        for question in vuln_settings["Forensic"]:
-            if question != 1:
-                location = vuln_settings["Forensic"][question]["Checks"]["Location"].get()
-                if location:
-                    # Extract number from location path if it matches the pattern
-                    try:
-                        # Find "Forensic Question X.txt" in the path
-                        if "Forensic Question " in location and location.endswith(".txt"):
-                            # Get the filename from the full path
-                            filename = os.path.basename(location)
-                            num_str = filename[18:-4]  # Skip "Forensic Question " and ".txt"
-                            num = int(num_str)
-                            existing_numbers.add(num)
-                    except ValueError:
-                        pass  # Ignore non-standard paths
-        
-        # Find available numbers starting from 1
-        available_numbers = []
-        num = 1
-        for question in vuln_settings["Forensic"]:
-            if question != 1:
-                # Find next available number
-                while num in existing_numbers:
-                    num += 1
-                available_numbers.append(num)
-                num += 1
-        
-        # Now assign the available numbers to questions
-        num_index = 0
-        for question in vuln_settings["Forensic"]:
-            if question != 1:
-                location = vuln_settings["Forensic"][question]["Checks"][
-                    "Location"
-                ].get()
-                if location == "":
-                    q_num = available_numbers[num_index]
-                    vuln_settings["Forensic"][question]["Checks"]["Location"].set(
-                        str(root.MenuSettings["Desktop"].get())
-                        + "Forensic Question "
-                        + str(q_num)
-                        + ".txt"
-                    )
-                    location = vuln_settings["Forensic"][question]["Checks"][
-                        "Location"
-                    ].get()
-                    num_index += 1
-                g = open(location, "w+")
-                g.write(
-                    qHeader
-                    + vuln_settings["Forensic"][question]["Checks"]["Question"].get()
-                    + qFooter
-                )
-                g.close()
-                
-                # Set permissions to give basic users write access (0o666 = rw-rw-rw-)
-                os.chmod(location, 0o666)
+    footer = "\n\nANSWER: <TypeAnswerHere>"
+    desktop = forensic_desktop()
+    destinations = {}
+    for row_id, row in questions.items():
+        if row_id == 1:
+            continue
+        location = row["Checks"]["Location"]
+        value = location.get().strip()
+        if not value:
+            value = str(default_forensic_location(questions, row_id))
+            location.set(value)
+        path = Path(os.path.abspath(desktop / value))
+        if path in destinations:
+            raise ValueError(f"Two forensic questions use the same file: {path}")
+        destinations[path] = row["Checks"]
+
+    def open_existing(filename, flags):
+        return os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    for path, checks in destinations.items():
+        content = header + checks["Question"].get() + footer
+        try:
+            with open(path, "x", encoding="utf-8") as question_file:
+                question_file.write(content)
+                os.fchmod(question_file.fileno(), 0o666)
+        except FileExistsError:
+            # Only overwrite an existing file if it is a generated question.
+            with open(path, "r+", encoding="utf-8", opener=open_existing) as question_file:
+                info = os.fstat(question_file.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or question_file.read(len(header)) != header
+                ):
+                    raise ValueError(f"Choose a different location. The file already exists: {path}")
+                question_file.seek(0)
+                question_file.write(content)
+                question_file.truncate()
+                os.fchmod(question_file.fileno(), 0o666)
+        checks["Location"].set(str(path))
 
 
 def resource_path(relative_path):
@@ -1382,7 +1337,8 @@ def commit_config():
     Returns:
         None
     """
-    save_config()
+    if not save_config():
+        return
 
     # check
     output_directory = "/etc/CYBERPATRIOT_DO_NOT_REMOVE/"
@@ -1453,11 +1409,8 @@ def save_config():
     """
     Save current configuration and vulnerability settings to the database and create forensic files.
 
-    Args:
-        None
-
     Returns:
-        None
+        bool: Whether the configuration was saved successfully.
     """
     desk = f'/home/{os.environ.get("SUDO_USER")}/Desktop'
     if desk not in root.MenuSettings["Desktop"].get():
@@ -1482,12 +1435,17 @@ def save_config():
                         # If not valid, set to 0
                         points_var.set(0)
     
-    create_forensic()
+    try:
+        create_forensic()
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Forensic question location", str(error))
+        return False
     tally()
     Settings.update_table(root.MenuSettings)
     for vuln in vuln_settings:
         Vulnerabilities.update_table(vuln, vuln_settings[vuln])
     Vulnerabilities.cleanup()
+    return True
 
 
 # score count
@@ -1631,7 +1589,8 @@ def generate_export(extension):
     Returns:
         None
     """
-    save_config()
+    if not save_config():
+        return
     default = False
     saveLocation = filedialog.asksaveasfilename(
         title="Select Save Location",
